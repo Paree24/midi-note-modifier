@@ -47,7 +47,11 @@ MidiNoteModifierProcessor::MidiNoteModifierProcessor()
     // (a host state recall later overrides this per instance)
     if (auto* p = apvts.getParameter("theme"))
     {
-        p->setValueNotifyingHost(p->convertTo0to1(loadDefaultTheme()));
+        // quietly: notifying the host from the constructor marked projects
+        // as modified on load in some hosts
+        const int theme = loadDefaultTheme();
+        p->setValue(p->convertTo0to1((float) theme));   // the parameter itself, no host callback
+        if (auto* raw = apvts.getRawParameterValue("theme")) raw->store((float) theme); // and the APVTS mirror
         undoHistory.ignoreParameter(p->getParameterIndex()); // colour scheme isn't an edit
     }
 }
@@ -473,6 +477,9 @@ void MidiNoteModifierProcessor::queueAuditionNote(bool on, int midiNote, int vel
     const auto scope = auditionFifo.write(1);
     if (scope.blockSize1 > 0) auditionBuf[scope.startIndex1] = { on, midiNote, velocity };
     else if (scope.blockSize2 > 0) auditionBuf[scope.startIndex2] = { on, midiNote, velocity };
+    // FIFO full: a dropped note-on is harmless, a dropped note-off hangs the
+    // note, so offs fall back to a per-note flag the audio thread also reads
+    else if (! on) auditionOffOverflow[(size_t) juce::jlimit(0, 127, midiNote)].store(true);
 }
 
 float MidiNoteModifierProcessor::getRateBeats() const
@@ -499,19 +506,25 @@ float MidiNoteModifierProcessor::getRateBeats() const
     }
 }
 
+// message thread: its own copy of the scale (currentIntervalsRT() rebuilds the
+// vector the audio thread iterates, so calling it from here was a data race)
 int MidiNoteModifierProcessor::previewChord(int degree, int* out)
 {
-    const auto& iv = currentIntervalsRT();
+    const auto iv = currentIntervals();
     if (degree < 0 || degree >= (int) iv.size()) return 0;
     int count = 0, deg = 0;
-    buildChordForSnapped(60 + currentRoot() + iv[(size_t) degree], out, count, deg);
+    buildChordForSnapped(60 + currentRoot() + iv[(size_t) degree], iv, out, count, deg);
     return count;
 }
 
 int MidiNoteModifierProcessor::buildChordForSnapped(int snapped, int* out, int& count, int& degreeOut)
 {
+    return buildChordForSnapped(snapped, currentIntervalsRT(), out, count, degreeOut);
+}
+
+int MidiNoteModifierProcessor::buildChordForSnapped(int snapped, const std::vector<int>& intervals, int* out, int& count, int& degreeOut)
+{
     int root = currentRoot();
-    const auto& intervals = currentIntervalsRT();
     int scaleIdx = (int) pScale->load();
     auto& facts = Scales::factoryScales();
     bool powerDefault = scaleIdx >= 0 && scaleIdx < (int) facts.size()
@@ -552,7 +565,7 @@ int MidiNoteModifierProcessor::buildChordForSnapped(int snapped, int* out, int& 
     int inv = (int) pInversion->load();
     bool lower = pInvLower->load() > 0.5f;
     bool bass = pBassBelow->load() > 0.5f;
-    applyInversionBass(out, count, inv, lower, bass);
+    applyInversionBass(out, count, inv, lower, bass, snapped);
     std::sort(out, out + count);
     count = (int) (std::unique(out, out + count) - out);
     return deg;
@@ -560,7 +573,7 @@ int MidiNoteModifierProcessor::buildChordForSnapped(int snapped, int* out, int& 
 
 // chord: sorted-or-not note array with room for kMaxEmit entries
 void MidiNoteModifierProcessor::applyInversionBass(int* chord, int& count, int inversion,
-                                                   bool lower, bool bassBelow)
+                                                   bool lower, bool bassBelow, int rootNote)
 {
     if (count > 1)
     {
@@ -589,8 +602,10 @@ void MidiNoteModifierProcessor::applyInversionBass(int* chord, int& count, int i
     }
     if (bassBelow && count > 0 && count < kMaxEmit)
     {
-        int b = chord[0] - 12;
-        // bass is the chord root an octave below (use lowest note as root ref)
+        // bass is the chord ROOT, under the whole voicing: with an inversion the
+        // lowest note is the 3rd or 5th, and doubling that was not a root bass
+        int b = rootNote >= 0 ? rootNote : chord[0];
+        while (b >= chord[0]) b -= 12;
         if (b >= 0)
         {
             std::copy_backward(chord, chord + count, chord + count + 1);
@@ -649,10 +664,11 @@ void MidiNoteModifierProcessor::voiceNoteOff(juce::MidiBuffer& out, int pos, int
 
 // Release one plain voice note: a strummed note that hasn't sounded yet is
 // simply cancelled, otherwise its note-off is sent (ref-counted).
-void MidiNoteModifierProcessor::releaseVoiceNote(juce::MidiBuffer& out, int pos, int note, int ch)
+void MidiNoteModifierProcessor::releaseVoiceNote(juce::MidiBuffer& out, int pos, int note, int ch, int owner)
 {
     for (int i = 0; i < numPendingOns; ++i)
-        if (pendingOns[i].note == note && pendingOns[i].channel == ch)
+        if (pendingOns[i].note == note && pendingOns[i].channel == ch
+            && (owner < 0 || pendingOns[i].owner < 0 || pendingOns[i].owner == owner))
         {
             std::copy(pendingOns + i + 1, pendingOns + numPendingOns, pendingOns + i);
             --numPendingOns;
@@ -885,7 +901,7 @@ void MidiNoteModifierProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
                     for (int k = 0; k < old.numEmitted; ++k)
                     {
                         if (sustainDown) addDeferred(out, pos, old.emitted[k], old.channel);
-                        else releaseVoiceNote(out, pos, old.emitted[k], old.channel);
+                        else releaseVoiceNote(out, pos, old.emitted[k], old.channel, inNote);
                     }
                 removeVoice(inNote);
             }
@@ -913,7 +929,7 @@ void MidiNoteModifierProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
                 {
                     int off = i * strumStep;
                     if (off == 0 || numPendingOns >= kMaxPendingOns) voiceNoteOn(out, pos, chord[i], ch, vel);
-                    else pendingOns[numPendingOns++] = { sampleClock + pos + off, chord[i], ch, vel };
+                    else pendingOns[numPendingOns++] = { sampleClock + pos + off, chord[i], ch, vel, inNote };
                 }
             }
             auto& v = voices[inNote];
@@ -960,7 +976,7 @@ void MidiNoteModifierProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
                 for (int k = 0; k < v.numEmitted; ++k)
                 {
                     if (sustainDown) addDeferred(out, pos, v.emitted[k], vch);
-                    else releaseVoiceNote(out, pos, v.emitted[k], vch);
+                    else releaseVoiceNote(out, pos, v.emitted[k], vch, inNote);
                 }
                 removeVoice(inNote);
             }
@@ -1028,6 +1044,9 @@ void MidiNoteModifierProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
         };
         feed(scope.startIndex1, scope.blockSize1);
         feed(scope.startIndex2, scope.blockSize2);
+        for (int note = 0; note < 128; ++note)
+            if (auditionOffOverflow[(size_t) note].exchange(false))
+                handleMessage(juce::MidiMessage::noteOff(1, note), 0);
     };
 
     bool auditionsFed = false;
@@ -1088,7 +1107,15 @@ void MidiNoteModifierProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
         {
             arpImmediatePending = false;
             fireStep(arpImmediatePos, arpImmediateCh, tickSamples);
-            if (synced) nextPpq = ppqPos + arpImmediatePos / samplesPerBeat + intervalBeats;
+            if (synced)
+            {
+                // the immediate step follows the key press; the next one is back
+                // on the host grid (at least half a step later), so a late chord
+                // doesn't drag the whole pattern off the grid
+                const double nowPpq = ppqPos + arpImmediatePos / samplesPerBeat;
+                nextPpq = std::ceil(nowPpq / intervalBeats - 1.0e-9) * intervalBeats;
+                if (nextPpq - nowPpq < intervalBeats * 0.5) nextPpq += intervalBeats;
+            }
             else samplesToNextTick = arpImmediatePos + tickSamples;
         }
 
@@ -1103,7 +1130,9 @@ void MidiNoteModifierProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
 
             while (guard++ < 64)
             {
-                double swing = swingDelayBeats();
+                // swing parity from the grid (the bar), not from the key press
+                const auto gridStep = (juce::int64) std::llround(nextPpq / intervalBeats);
+                double swing = (gridStep & 1) != 0 ? swingFrac * intervalBeats * 0.5 : 0.0;
                 double at = nextPpq + swing;
                 if (at >= blockEndPpq) break;
                 int sampleOff = juce::jlimit(0, numSamples - 1, (int) ((at - ppqPos) * samplesPerBeat));

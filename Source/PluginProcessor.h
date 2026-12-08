@@ -95,7 +95,7 @@ private:
     static constexpr int kAuditionFifoSize = 64;
 
     struct Voice { bool active = false; int snapped = -1; int channel = 1; int numEmitted = 0; int emitted[kMaxEmit] {}; };
-    struct PendingOn { juce::int64 time = 0; int note = 0; int channel = 1; float vel = 0.0f; };
+    struct PendingOn { juce::int64 time = 0; int note = 0; int channel = 1; float vel = 0.0f; int owner = -1; }; // owner: input key
     struct Deferred { int first = 0; int second = 1; bool operator==(const Deferred& o) const { return first == o.first && second == o.second; } };
 
     double currentSampleRate = 44100.0;
@@ -159,6 +159,7 @@ private:
     struct Audition { bool on; int note; int vel; };
     juce::AbstractFifo auditionFifo { kAuditionFifoSize };
     Audition auditionBuf[kAuditionFifoSize] {};
+    std::array<std::atomic<bool>, 128> auditionOffOverflow {};   // note-offs that found the FIFO full
 
     std::atomic<bool> panicFlag { false };
 
@@ -178,15 +179,16 @@ private:
 
     // helpers
     float getRateBeats() const; // quarter-note multiples for current rate param
-    int buildChordForSnapped(int snapped, int* out, int& count, int& degreeOut);
-    static void applyInversionBass(int* chord, int& count, int inversion, bool lower, bool bassBelow);
+    int buildChordForSnapped(int snapped, int* out, int& count, int& degreeOut);   // audio thread
+    int buildChordForSnapped(int snapped, const std::vector<int>& intervals, int* out, int& count, int& degreeOut);
+    static void applyInversionBass(int* chord, int& count, int inversion, bool lower, bool bassBelow, int rootNote = -1);
     void noteOnOut(juce::MidiBuffer& out, int samplePos, int note, int channel, float vel);
     void noteOffOut(juce::MidiBuffer& out, int samplePos, int note, int channel);
     void killAllSound(juce::MidiBuffer& out);
     void resetAllNoteState();
     void voiceNoteOn(juce::MidiBuffer& out, int samplePos, int note, int channel, float vel);
     void voiceNoteOff(juce::MidiBuffer& out, int samplePos, int note, int channel);
-    void releaseVoiceNote(juce::MidiBuffer& out, int samplePos, int note, int channel);
+    void releaseVoiceNote(juce::MidiBuffer& out, int samplePos, int note, int channel, int owner = -1); // owner >= 0: only its own pending strum notes
     void addDeferred(juce::MidiBuffer& out, int samplePos, int note, int channel);
     void removeVoice(int inNote);
     int firstVoiceChannel() const;

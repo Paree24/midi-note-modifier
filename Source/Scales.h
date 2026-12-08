@@ -200,8 +200,14 @@ namespace Scales
         int pos = whitePosInOctave(w % 12);
         if (pos < 0) pos = 0;
         int len = (int) intervals.size();
-        int base = (w / 12) * 12 + root;
-        int n = base + intervals[(size_t) (pos % len)] + 12 * (pos / len);
+        // count white keys from middle C, so consecutive white keys are
+        // consecutive degrees for ANY scale length: a 5-note scale no longer
+        // repeats on A/B, an 8-note one no longer loses its 8th degree.
+        // (For 7-note scales this is the same octave-anchored map as before.)
+        int d = (w / 12 - 5) * 7 + pos;
+        int oct = d >= 0 ? d / len : -((-d + len - 1) / len);
+        int idx = d - oct * len;
+        int n = 60 + root + intervals[(size_t) idx] + 12 * oct;
         return n < 0 ? 0 : (n > 127 ? 127 : n);
     }
 
@@ -279,8 +285,9 @@ namespace Scales
     // Allocation-free form: writes 1 or 3 intervals, returns the count.
     inline int diatonicTriad(int degree, const std::vector<int>& intervals, int* out)
     {
-        if (intervals.empty()) { out[0] = 0; return 1; }
         int n = (int) intervals.size();
+        // fewer than 3 notes: no triad to stack (it gave octaves), play the note alone
+        if (n < 3) { out[0] = 0; return 1; }
         auto height = [&](int degOffset) {
             int idx = (degree + degOffset) % n;
             int oct = (degree + degOffset) / n;
